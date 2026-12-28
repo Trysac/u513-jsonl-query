@@ -1,31 +1,21 @@
 # Architecture
 
-## Purpose
+## Overview
 
-`trysac-jsonl-query` is a small, dependency-free Rust library: Streams JSON Lines files through a small jq-like language, uses several threads and keeps the input order in the output
+`trysac-jsonl-query` has three layers:
 
-## Shape
+- `lang`: parser and evaluator of the query language. A query is a list of filter stages (path, object construction, select) with an optional final aggregate. Parsing is recursive descent with a nesting depth limit (32), a term limit (256) and a 64 KiB size limit; syntax errors carry a byte offset.
+- `exec`: the `Runner`. The reading thread splits the input into chunks of whole lines (about 1 MiB by default), worker threads parse and evaluate each chunk, and the calling thread writes results in chunk order.
+- `cli`: argument parsing and exit codes. `src/main.rs` only collects the arguments and forwards them to `cli::run`.
 
-```text
-caller code --> crate jsonl_query (src/lib.rs)
-                    |
-                    +-- pure functions, no I/O, no global mutable state
-                    +-- private modules under src/ (optional)
-```
+## Back-pressure
 
-- **Public API**: every `pub` item reachable from `src/lib.rs`. Private modules and `pub(crate)` items
-  may change without a major version.
-- **Errors**: invalid input returns `Err` with the crate's `Error` enum (`#[non_exhaustive]`, so new
-  variants are not breaking). The library never panics on input, prints or exits.
-- **Side effects**: none. If a feature needs I/O, accept a trait (`std::io::Read` or a small custom
-  one) instead of opening resources, and record the choice in an ADR.
-- **Safety**: `unsafe` code is forbidden by the crate's lints.
+A gate counts live chunks. The reader takes a permit before reading a chunk, and the writer returns it after the chunk's output has been written. With `threads * 4` permits, memory use stays bounded whatever the input size; `Summary::peak_chunks` reports the high-water mark.
 
-## Quality contract
+## Order and determinism
 
-`scripts/check` is the single definition of the gates; `fabrica.json` tells the factory and CI
-how to run it. See [TESTING.md](TESTING.md).
+Chunks carry a sequence number and the writer reorders them with a map. Chunk boundaries do not depend on the thread count. Aggregates are computed per chunk and merged in sequence order, so output is byte-identical for any thread count.
 
-## Decisions
+## Limits
 
-Architecture decisions are recorded in [decisions/](decisions/) as numbered ADRs.
+Records above `max_record_bytes` (16 MiB by default) are rejected while reading, before the rest of the line is buffered. `group_by` holds at most `max_groups` (one million by default) groups. Error messages hold at most 200 characters.

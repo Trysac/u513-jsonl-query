@@ -1,16 +1,15 @@
 # jsonl-query
 
-> Streams JSON Lines files through a small jq-like language, uses several threads and keeps the input order in the output Rust crate `trysac-jsonl-query`, library `jsonl_query`, MIT licensed,
-> Rust >= 1.88 (edition 2024), standard library only.
+> Streams JSON Lines files through a small jq-like query language, uses several threads and keeps the input order in the output. Rust crate `trysac-jsonl-query`, library `jsonl_query`, MIT licensed, Rust >= 1.88 (edition 2024), dependencies serde_json, memchr.
 
 ## Docs
 
-- [README](README.md): problem, install, usage example
-- [AGENTS](AGENTS.md): commands, folder map, conventions, limits
-- [Architecture](docs/ARCHITECTURE.md): shape of the crate and its public API
+- [README](README.md): problem, install, usage example, public API
+- [Architecture](docs/ARCHITECTURE.md): shape of the crate and its layers
+- [Security](docs/SECURITY.md): threat model
 - [Testing](docs/TESTING.md): how to run and extend the tests
 
 ## Optional
 
 - [Stack](docs/STACK.md): tools used and discarded
-- [Changelog](CHANGELOG.md): release history
+- [Project](docs/PROJECT.md): objective, scope

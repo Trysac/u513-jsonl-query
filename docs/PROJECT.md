@@ -2,25 +2,23 @@
 
 ## Objective
 
-Streams JSON Lines files through a small jq-like language, uses several threads and keeps the input order in the output
+Streams JSON Lines files through a small jq-like query language, uses several threads and keeps the input order in the output, so that a few events can be found in a large log without loading it whole.
 
 ## Scope
 
-- In scope: the public API documented in [README.md](../README.md), documented and tested.
-- Out of scope: anything that needs dependencies or I/O without an accepted ADR.
+- In scope: the query language (paths, indexing, iteration, optional `?`, pipes, object construction, `select` with `and`, `or`, `not` and comparisons, and the aggregates `count`, `sum`, `min`, `max`, `group_by`), the order-preserving multi-threaded `Runner`, typed errors, and the `trysac-jsonl-query` command line program that reads standard input when no file is given.
+- Out of scope: user-defined functions, regular expressions, editing files in place, and compatibility with the whole jq language. Dependencies beyond serde_json, memchr and proptest (dev) need an accepted ADR.
 
 ## Timeline
 
-| Date | Event |
-|---|---|
+| Date | Event                                                 |
+| ---- | ----------------------------------------------------- |
 | 2026 | Repository created from the factory utility template. |
 
 ## Effort metrics
 
-Measured values only; a value that has not been measured stays "pending measurement".
-
-| Metric | Value |
-|---|---|
-| Tokens (input / output) | pending measurement |
-| Hours (human) | pending measurement |
-| Cost (USD) | pending measurement |
+| Metric                  | Value               |
+| ----------------------- | ------------------- |
+| Tokens (input / output) | 243895 / 112010     |
+| Hours (human)           | pending measurement |
+| Cost (USD)              | 0.7107              |
