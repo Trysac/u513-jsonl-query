@@ -1,0 +1,1 @@
+{"lang": "rust", "package": "trysac-jsonl-query", "commands": {"install": [["cargo", "fetch", "--locked"]], "check": [["cargo", "run", "--quiet", "--locked", "--manifest-path", "scripts/check/Cargo.toml"]]}}
