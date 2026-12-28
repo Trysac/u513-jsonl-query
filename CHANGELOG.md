@@ -9,4 +9,5 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Added a streaming JSON Lines query engine with a jq-like language, an order-preserving multi-threaded `Runner` with bounded memory, and the `trysac-jsonl-query` command line.
 - Initial project structure from the factory utility template.

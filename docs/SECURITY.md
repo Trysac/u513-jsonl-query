@@ -1,24 +1,21 @@
-# Security notes
+# Security
 
 ## Threat model
 
-`trysac-jsonl-query` is a pure library without I/O. The main risks are:
+Input files and queries are untrusted. The library never executes input and contains no `unsafe` code.
 
-- **Supply chain**: a compromised dependency or CI action. Mitigation: standard library only,
-  `Cargo.lock` with crates.io checksums and `--locked` builds, `cargo-audit` (RustSec) and
-  OSV-Scanner in the gates, Dependabot weekly updates, actions pinned by commit SHA, minimal
-  workflow permissions.
-- **Leaked secrets**: tokens committed by mistake. Mitigation: `gitleaks` runs in the local gates
-  and in CI; `.env` files are git-ignored.
-- **Insecure code**: memory unsafety, disabled TLS verification, command injection. Mitigation:
-  `unsafe_code = "forbid"` in `Cargo.toml`, clippy with `-D warnings`, and the factory's Semgrep
-  rules (`.semgrep/factory-rules.yml`, `nosemgrep` ignored); fix the code instead of silencing it.
-- **Untrusted input**: callers may pass hostile strings. Mitigation: validate input and return
-  explicit errors; never panic on input; never spawn a shell with untrusted data.
+Defended:
 
-## Publishing
+- Oversized records: a record longer than `max_record_bytes` (16 MiB by default) is rejected while reading, without buffering the rest of the line.
+- Oversized queries: text above 64 KiB is rejected; nesting depth is limited to 32 and the number of terms to 256.
+- Memory during streaming: at most `threads * 4` chunks are alive; `group_by` tables are capped by `max_groups` (one million by default).
+- Error output: messages are at most 200 characters and describe the failure; evaluation errors do not echo record data.
 
-Releases are git tags; publishing to crates.io needs a registry token, which is never stored in the
-repository.
+Not defended:
 
-To report a vulnerability, see [SECURITY.md](../SECURITY.md).
+- Deep JSON is limited only by serde_json's own recursion limit (128 levels); deeper records are reported as invalid records, and this limit is not configurable here.
+- Aggregates over many distinct keys can use memory up to `max_groups` groups, which is a configured limit, not a hard memory cap.
+- Input is read in full for a valid record; the crate does not sandbox or time-limit evaluation of a query.
+- Output files are written as given; the program does not verify their integrity.
+
+Report vulnerabilities as described in the root `SECURITY.md`.
