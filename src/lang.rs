@@ -1,7 +1,7 @@
 //! The query language: parser and evaluator.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde_json::{Map, Number, Value};
@@ -10,6 +10,8 @@ use serde_json::{Map, Number, Value};
 pub const MAX_QUERY_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_TERMS: usize = 256;
+/// 2^53: every integer below it has an exact `f64`.
+const EXACT_FLOAT_LIMIT: f64 = 9_007_199_254_740_992.0;
 
 static NULL: Value = Value::Null;
 
@@ -178,35 +180,27 @@ fn pick(a: &[Value], i: i64) -> &Value {
         .unwrap_or(&NULL)
 }
 
+/// Follows a path. Only `[]` recurses, so the depth is bounded by the nesting of the record and not
+/// by the length of the path.
 fn walk<'a>(segs: &[Seg], v: &'a Value, out: &mut Vec<&'a Value>) -> Result<(), EvalError> {
-    let Some((seg, rest)) = segs.split_first() else {
-        out.push(v);
-        return Ok(());
-    };
-    match (&seg.kind, v) {
-        (SegKind::Field(name), Value::Object(m)) => walk(rest, m.get(name).unwrap_or(&NULL), out),
-        (SegKind::Field(_) | SegKind::Index(_), Value::Null) => walk(rest, &NULL, out),
-        (SegKind::Index(i), Value::Array(a)) => walk(rest, pick(a, *i), out),
-        (SegKind::Iter, Value::Array(a)) => {
-            for x in a {
-                walk(rest, x, out)?;
+    let mut cur = v;
+    for (i, seg) in segs.iter().enumerate() {
+        cur = match (&seg.kind, cur) {
+            (SegKind::Field(name), Value::Object(m)) => m.get(name).unwrap_or(&NULL),
+            (SegKind::Field(_) | SegKind::Index(_), Value::Null) => &NULL,
+            (SegKind::Index(n), Value::Array(a)) => pick(a, *n),
+            (SegKind::Iter, Value::Array(a)) => {
+                return a.iter().try_for_each(|x| walk(&segs[i + 1..], x, out));
             }
-            Ok(())
-        }
-        (SegKind::Iter, Value::Object(m)) => {
-            for x in m.values() {
-                walk(rest, x, out)?;
+            (SegKind::Iter, Value::Object(m)) => {
+                return m.values().try_for_each(|x| walk(&segs[i + 1..], x, out));
             }
-            Ok(())
-        }
-        (kind, other) => {
-            if seg.opt {
-                Ok(())
-            } else {
-                Err(EvalError::new(mismatch(kind, other)))
-            }
-        }
+            _ if seg.opt => return Ok(()),
+            (kind, other) => return Err(EvalError::new(mismatch(kind, other))),
+        };
     }
+    out.push(cur);
+    Ok(())
 }
 
 fn first_of<'a>(p: &[Seg], v: &'a Value) -> Result<&'a Value, EvalError> {
@@ -227,16 +221,38 @@ fn rank(v: &Value) -> u8 {
     }
 }
 
+fn integer(n: &Number) -> Option<i128> {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+}
+
+/// Compares an integer with a float by their exact values.
+fn cmp_int_float(int: i128, rounded: f64, float: f64) -> Ordering {
+    // Rounding is monotonic, so only a tie between large numbers can hide a difference.
+    match rounded.partial_cmp(&float) {
+        Some(Ordering::Equal) if float.abs() >= EXACT_FLOAT_LIMIT => format!("{float:.0}")
+            .parse()
+            .map_or(Ordering::Equal, |exact: i128| int.cmp(&exact)),
+        Some(ord) => ord,
+        None => Ordering::Equal,
+    }
+}
+
+fn cmp_numbers(ln: &Number, rn: &Number) -> Ordering {
+    let (lf, rf) = (ln.as_f64().unwrap_or(0.0), rn.as_f64().unwrap_or(0.0));
+    match (integer(ln), integer(rn)) {
+        (Some(li), Some(ri)) => li.cmp(&ri),
+        (Some(li), None) => cmp_int_float(li, lf, rf),
+        (None, Some(ri)) => cmp_int_float(ri, rf, lf).reverse(),
+        (None, None) => lf.partial_cmp(&rf).unwrap_or(Ordering::Equal),
+    }
+}
+
 /// Total order: null < false < true < numbers < strings < arrays < objects.
 pub(crate) fn cmp_values(left: &Value, right: &Value) -> Ordering {
     match (left, right) {
-        (Value::Number(ln), Value::Number(rn)) => match (ln.as_i64(), rn.as_i64()) {
-            (Some(li), Some(ri)) => li.cmp(&ri),
-            _ => ln
-                .as_f64()
-                .partial_cmp(&rn.as_f64())
-                .unwrap_or(Ordering::Equal),
-        },
+        (Value::Number(ln), Value::Number(rn)) => cmp_numbers(ln, rn),
         (Value::String(ls), Value::String(rs)) => ls.cmp(rs),
         (Value::Array(la), Value::Array(ra)) => {
             for (lv, rv) in la.iter().zip(ra) {
@@ -359,6 +375,35 @@ pub(crate) enum Acc {
 }
 
 impl Acc {
+    fn add(&mut self, found: &[&Value]) {
+        for x in found {
+            match self {
+                Self::Count(n) => *n = n.saturating_add(1),
+                Self::Sum(s) => {
+                    if let Value::Number(n) = x {
+                        *s = s.plus(Num::of(n));
+                    }
+                }
+                Self::Min(cur) => {
+                    if cur
+                        .as_ref()
+                        .is_none_or(|c| cmp_values(x, c) == Ordering::Less)
+                    {
+                        *cur = Some((*x).clone());
+                    }
+                }
+                Self::Max(cur) => {
+                    if cur
+                        .as_ref()
+                        .is_none_or(|c| cmp_values(x, c) == Ordering::Greater)
+                    {
+                        *cur = Some((*x).clone());
+                    }
+                }
+            }
+        }
+    }
+
     fn merge(&mut self, other: Self) {
         match (self, other) {
             (Self::Count(a), Self::Count(b)) => *a = a.saturating_add(b),
@@ -399,45 +444,15 @@ impl AggKind {
         }
     }
 
-    fn feed(&self, acc: &mut Acc, v: &Value) -> Result<(), EvalError> {
-        match (self, acc) {
-            (Self::Count, Acc::Count(n)) => *n += 1,
-            (Self::Sum(p), Acc::Sum(s)) => {
-                let mut found = Vec::new();
-                walk(p, v, &mut found)?;
-                for x in found {
-                    if let Value::Number(n) = x {
-                        *s = s.plus(Num::of(n));
-                    }
-                }
+    /// Collects the values this aggregate reads from one result. Nothing is counted yet.
+    fn collect<'a>(&self, v: &'a Value, found: &mut Vec<&'a Value>) -> Result<(), EvalError> {
+        match self {
+            Self::Count => {
+                found.push(v);
+                Ok(())
             }
-            (Self::Min(p), Acc::Min(cur)) => {
-                let mut found = Vec::new();
-                walk(p, v, &mut found)?;
-                for x in found {
-                    if cur
-                        .as_ref()
-                        .is_none_or(|c| cmp_values(x, c) == Ordering::Less)
-                    {
-                        *cur = Some(x.clone());
-                    }
-                }
-            }
-            (Self::Max(p), Acc::Max(cur)) => {
-                let mut found = Vec::new();
-                walk(p, v, &mut found)?;
-                for x in found {
-                    if cur
-                        .as_ref()
-                        .is_none_or(|c| cmp_values(x, c) == Ordering::Greater)
-                    {
-                        *cur = Some(x.clone());
-                    }
-                }
-            }
-            _ => {}
+            Self::Sum(p) | Self::Min(p) | Self::Max(p) => walk(p, v, found),
         }
-        Ok(())
     }
 }
 
@@ -448,11 +463,35 @@ pub(crate) enum AggError {
     Groups,
 }
 
+/// Group key ordered like the query language, so keys that are `==` share a group.
+#[derive(Debug)]
+pub(crate) struct GroupKey(Value);
+
+impl Ord for GroupKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_values(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for GroupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for GroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for GroupKey {}
+
 /// Partial aggregate state of a chunk or of the whole stream.
 #[derive(Debug)]
 pub(crate) enum AggState {
     Plain(Acc),
-    Groups(HashMap<String, (Value, Acc)>),
+    Groups(BTreeMap<GroupKey, Acc>),
 }
 
 impl AggState {
@@ -460,15 +499,15 @@ impl AggState {
         match (self, other) {
             (Self::Plain(a), Self::Plain(b)) => a.merge(b),
             (Self::Groups(a), Self::Groups(b)) => {
-                for (id, (key, acc)) in b {
-                    if let Some(e) = a.get_mut(&id) {
-                        e.1.merge(acc);
+                for (key, acc) in b {
+                    if let Some(e) = a.get_mut(&key) {
+                        e.merge(acc);
                         continue;
                     }
                     if a.len() >= max_groups {
                         return Err(AggError::Groups);
                     }
-                    a.insert(id, (key, acc));
+                    a.insert(key, acc);
                 }
             }
             _ => {}
@@ -479,19 +518,15 @@ impl AggState {
     pub(crate) fn finish(self) -> Vec<Value> {
         match self {
             Self::Plain(acc) => vec![acc.into_value()],
-            Self::Groups(map) => {
-                let mut rows: Vec<(String, Value, Acc)> =
-                    map.into_iter().map(|(id, (k, a))| (id, k, a)).collect();
-                rows.sort_by(|x, y| cmp_values(&x.1, &y.1).then_with(|| x.0.cmp(&y.0)));
-                rows.into_iter()
-                    .map(|(_, k, a)| {
-                        let mut m = Map::new();
-                        m.insert("key".to_string(), k);
-                        m.insert("value".to_string(), a.into_value());
-                        Value::Object(m)
-                    })
-                    .collect()
-            }
+            Self::Groups(map) => map
+                .into_iter()
+                .map(|(k, a)| {
+                    let mut m = Map::new();
+                    m.insert("key".to_string(), k.0);
+                    m.insert("value".to_string(), a.into_value());
+                    Value::Object(m)
+                })
+                .collect(),
         }
     }
 }
@@ -558,31 +593,45 @@ impl Query {
     pub(crate) fn new_state(&self) -> Option<AggState> {
         match self.aggregate.as_ref()? {
             Aggregate::Plain(kind) => Some(AggState::Plain(kind.init())),
-            Aggregate::Group(..) => Some(AggState::Groups(HashMap::new())),
+            Aggregate::Group(..) => Some(AggState::Groups(BTreeMap::new())),
         }
     }
 
+    /// Feeds all results of one record. A record that fails leaves the state unchanged, so a skipped
+    /// record never counts in part.
     pub(crate) fn feed(
         &self,
         state: &mut AggState,
-        v: &Value,
+        results: &[Value],
         max_groups: usize,
     ) -> Result<(), AggError> {
         match (self.aggregate.as_ref(), state) {
             (Some(Aggregate::Plain(kind)), AggState::Plain(acc)) => {
-                kind.feed(acc, v).map_err(AggError::Eval)
+                let mut found = Vec::new();
+                for v in results {
+                    kind.collect(v, &mut found).map_err(AggError::Eval)?;
+                }
+                acc.add(&found);
             }
             (Some(Aggregate::Group(key, kind)), AggState::Groups(map)) => {
-                let k = first_of(key, v).map_err(AggError::Eval)?;
-                let id = k.to_string();
-                if !map.contains_key(&id) && map.len() >= max_groups {
-                    return Err(AggError::Groups);
+                let mut rows = Vec::with_capacity(results.len());
+                for v in results {
+                    let k = first_of(key, v).map_err(AggError::Eval)?;
+                    let mut found = Vec::new();
+                    kind.collect(v, &mut found).map_err(AggError::Eval)?;
+                    rows.push((k, found));
                 }
-                let entry = map.entry(id).or_insert_with(|| (k.clone(), kind.init()));
-                kind.feed(&mut entry.1, v).map_err(AggError::Eval)
+                for (k, found) in rows {
+                    let id = GroupKey(k.clone());
+                    if !map.contains_key(&id) && map.len() >= max_groups {
+                        return Err(AggError::Groups);
+                    }
+                    map.entry(id).or_insert_with(|| kind.init()).add(&found);
+                }
             }
-            _ => Ok(()),
+            _ => {}
         }
+        Ok(())
     }
 }
 
@@ -669,6 +718,7 @@ impl<'a> Parser<'a> {
         loop {
             self.ws();
             let start = self.pos;
+            self.bump()?;
             match self.peek() {
                 Some(b'.') => stages.push(Stage::Path(self.path()?)),
                 Some(b'{') => stages.push(self.object()?),
@@ -806,7 +856,7 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek() {
                 None => return self.err("unterminated string"),
-                Some(b'\\') => self.pos += 2,
+                Some(b'\\') => self.pos = (self.pos + 2).min(self.src.len()),
                 Some(b'"') => {
                     self.pos += 1;
                     break;

@@ -432,14 +432,12 @@ impl Runner {
             .evaluate_owned(value)
             .map_err(|e| RecErr::Bad(clip(e.message())))?;
         if let Some(state) = out.state.as_mut() {
-            for v in &results {
-                self.query
-                    .feed(state, v, self.max_groups)
-                    .map_err(|e| match e {
-                        AggError::Eval(x) => RecErr::Bad(clip(x.message())),
-                        AggError::Groups => RecErr::Groups,
-                    })?;
-            }
+            self.query
+                .feed(state, &results, self.max_groups)
+                .map_err(|e| match e {
+                    AggError::Eval(x) => RecErr::Bad(clip(x.message())),
+                    AggError::Groups => RecErr::Groups,
+                })?;
         } else {
             for v in &results {
                 if serde_json::to_writer(&mut out.out, v).is_ok() {
@@ -465,8 +463,8 @@ impl Runner {
             pending.insert(seq, chunk);
             while let Some(c) = pending.remove(&next) {
                 next += 1;
-                gate.release();
                 self.absorb(c, w, &mut summary, &mut total)?;
+                gate.release();
             }
         }
         if let Some(state) = total.or_else(|| self.query.new_state()) {

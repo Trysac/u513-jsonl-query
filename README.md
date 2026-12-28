@@ -55,12 +55,14 @@ Exit codes: 0 success, 1 bad record or I/O error, 2 bad query or usage. Options:
 | `select(cond)` | keeps matching records; `and`, `or`, `not`, parentheses, `== != < <= > >=` |
 | `count`, `sum(.ms)`, `min(.ms)`, `max(.ms)`, `group_by(.path; count)` | aggregates, last stage only; memory grows with groups, not records |
 
-Values order as `null` < `false` < `true` < numbers < strings < arrays < objects. Output objects print their keys sorted. `group_by` prints one `{"key":..,"value":..}` line per group, sorted by key.
+Values order as `null` < `false` < `true` < numbers < strings < arrays < objects. Output objects print their keys sorted. `group_by` prints one `{"key":..,"value":..}` line per group, sorted by key; keys that are `==`, such as `1` and `1.0`, share a group.
+
+Numbers compare by their exact value. Integers outside the signed and unsigned 64-bit range are read as floating point.
 
 ## Limits
 
 - Records longer than `max_record_bytes` are rejected while reading.
-- Queries are limited to 64 KiB, nesting depth 32 and 256 terms.
+- Queries are limited to 64 KiB, nesting depth 32 and 256 terms (pipeline stages plus `and`, `or` and `not`).
 - `group_by` holds at most `max_groups` groups.
 - Error messages are at most 200 characters.
 

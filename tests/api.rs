@@ -53,6 +53,7 @@ fn parse_compiles_and_reports_the_offset_of_a_syntax_error() {
 #[test]
 fn syntax_error_offsets() {
     let cases = [
+        ("{\"a\\", 4),
         ("", 0),
         ("foo", 0),
         (".a | count | .b", 11),
@@ -369,6 +370,79 @@ fn literal_acceptance_names_record_skipped_and_peak_chunks() {
     let (_, summary) = run_cfg(".a", b"{\"a\":1}\nbad\n", 2, 1);
     assert_eq!(summary.skipped, 1);
     assert!(summary.peak_chunks <= 2 * 4);
+}
+
+#[test]
+fn a_skipped_record_never_counts_in_part() {
+    let run = |query: &str, input: &str| {
+        let (out, summary) = run_cfg(query, input.as_bytes(), 1, 1 << 20);
+        assert_eq!(summary.skipped, 1);
+        String::from_utf8(out).expect("utf8")
+    };
+    let input = "{\"p\":\"/x\",\"a\":5}\n{\"p\":\"/y\",\"a\":{\"b\":1}}\n";
+    assert_eq!(
+        run("group_by(.p; sum(.a.b))", input),
+        "{\"key\":\"/y\",\"value\":1}\n"
+    );
+    let input = "{\"i\":[{\"m\":5},3]}\n{\"i\":[{\"m\":2}]}\n";
+    for aggregate in ["sum(.m)", "min(.m)", "max(.m)"] {
+        assert_eq!(run(&format!(".i[] | {aggregate}"), input), "2\n");
+    }
+    assert_eq!(
+        run(".i[] | group_by(.m; count)", input),
+        "{\"key\":2,\"value\":1}\n"
+    );
+}
+
+#[test]
+fn numbers_compare_by_exact_value() {
+    let holds =
+        |record: &str, cond: &str| !run_text(&format!("select({cond})"), record, 1).is_empty();
+    let big = "{\"id\":18446744073709551614}\n";
+    assert!(!holds(big, ".id == 18446744073709551615"));
+    assert!(holds(big, ".id < 18446744073709551615"));
+    assert!(holds(big, ".id > 9223372036854775807"));
+    assert!(holds(big, ".id < 18446744073709551616.0"));
+    let odd = "{\"id\":9007199254740993}\n";
+    assert!(!holds(odd, ".id == 9007199254740992.0"));
+    assert!(holds(odd, ".id > 9007199254740992.0"));
+    assert!(holds(odd, "9007199254740992.0 < .id"));
+    assert!(holds(
+        "{\"id\":-9007199254740993}\n",
+        ".id < -9007199254740992.0"
+    ));
+    assert!(holds(
+        "{\"id\":9007199254740992}\n",
+        ".id == 9007199254740992.0"
+    ));
+}
+
+#[test]
+fn equal_numbers_share_a_group() {
+    let input = "{\"p\":1}\n{\"p\":1.0}\n{\"p\":2}\n";
+    let want = "{\"key\":1,\"value\":2}\n{\"key\":2,\"value\":1}\n";
+    for chunk in [1, 1 << 20] {
+        let (out, _) = run_cfg("group_by(.p; count)", input.as_bytes(), 2, chunk);
+        assert_eq!(String::from_utf8(out).expect("utf8"), want);
+    }
+}
+
+#[test]
+fn floats_keep_their_value() {
+    let input = "{\"z\":7.038531e-26}\n";
+    assert_eq!(run_text(".", input, 1), input);
+}
+
+#[test]
+fn long_queries_do_not_exhaust_the_stack() {
+    assert_eq!(run_text(&".a".repeat(32_000), "{}\n", 1), "null\n");
+    assert_eq!(run_text(&".[0]".repeat(16_000), "[]\n", 1), "null\n");
+    let stages = |n: usize| "{a:.}|".repeat(n) + ".b";
+    assert_eq!(run_text(&stages(255), "{}\n", 1), "null\n");
+    assert!(matches!(
+        Query::parse(&stages(256)),
+        Err(QueryError::Syntax { .. })
+    ));
 }
 
 struct Endless;
